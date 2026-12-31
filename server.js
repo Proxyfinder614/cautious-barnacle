@@ -7,6 +7,14 @@ const MAX_MEMBERS = 25;      // video goes browser-to-browser, so keep rooms sma
 const MAX_SPEAKERS = 8;
 const MAX_ROOMS = 200;
 const EMPTY_ROOM_MS = 10 * 60 * 1000;
+const MAX_FILE = 5 * 1024 * 1024;           // per upload
+const MAX_ROOM_FILES = 25 * 1024 * 1024;    // per room
+const MAX_ALL_FILES = 150 * 1024 * 1024;    // whole server (files are kept in memory)
+const PUBLIC_UPLOADS = process.env.PUBLIC_UPLOADS !== 'off';
+const INLINE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm',
+  'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav', 'audio/webm']);
+const files = new Map();
+let fileBytes = 0, pendingBytes = 0;
 
 const rooms = new Map();
 const newId = (n = 6) => crypto.randomBytes(n).toString('base64url');
@@ -19,10 +27,107 @@ function makeRoom(id, name, isPublic, ownerKey) {
 }
 makeRoom('open', 'The Open Room', true, null);
 
+function dropFile(id) {
+  const f = files.get(id);
+  if (!f) return;
+  fileBytes -= f.data.length;
+  files.delete(id);
+}
+function removeMessage(room, id) {
+  const i = room.history.findIndex(e => e.id === id);
+  if (i < 0) return;
+  const [entry] = room.history.splice(i, 1);
+  if (entry.file) dropFile(entry.file.id);
+  broadcast(room, { type: 'deleted', id });
+}
+function post(room, entry) {
+  room.history.push(entry);
+  if (room.history.length > 50) removeMessage(room, room.history[0].id);
+  broadcast(room, { type: 'chat', ...entry });
+}
+const uploadsAllowed = room => PUBLIC_UPLOADS || !room.isPublic;
+
+function upload(req, res) {
+  const q = new URL(req.url, 'http://x').searchParams;
+  const reply = (code, error) => {
+    res.writeHead(code, { 'Content-Type': 'application/json', Connection: 'close' });
+    res.end(JSON.stringify(error ? { error } : { ok: true }));
+  };
+  const find = () => {
+    for (const room of rooms.values())
+      for (const member of room.members.values())
+        if (member.token === req.headers['x-token']) return { room, member };
+  };
+  const found = find();
+  if (!found) return reply(403, 'Join a room first.');
+  if (!uploadsAllowed(found.room)) return reply(403, 'Uploads are turned off in public rooms.');
+  const size = Number(req.headers['content-length']);
+  if (!size || size > MAX_FILE) return reply(413, 'Files must be 5 MB or smaller.');
+  const now = Date.now();
+  if (now - (found.member.lastUpload || 0) < 3000) return reply(429, 'Wait a few seconds between uploads.');
+  if (pendingBytes + size > 30 * 1024 * 1024) return reply(503, 'Server is busy. Try again.');
+  found.member.lastUpload = now;
+  pendingBytes += size;
+  const chunks = [];
+  let got = 0;
+  req.on('data', c => { got += c.length; chunks.push(c); });
+  req.on('close', () => { pendingBytes -= size; });
+  req.on('error', () => {});
+  req.on('end', () => {
+    const again = find();   // they may have left or been kicked mid-upload
+    if (!again || got !== size) return reply(403, 'Upload cancelled.');
+    const { room, member } = again;
+    // make room by removing the oldest files
+    const roomBytes = () => room.history.reduce((n, e) => n + (e.file?.size || 0), 0);
+    while (roomBytes() + size > MAX_ROOM_FILES) removeMessage(room, room.history.find(e => e.file).id);
+    while (fileBytes + size > MAX_ALL_FILES) {
+      const [id, f] = files.entries().next().value;
+      removeMessage(f.room, f.messageId);
+      dropFile(id);
+    }
+    const id = newId(18), messageId = newId();
+    const name = clean(q.get('name'), 80) || 'file';
+    const type = INLINE_TYPES.has(q.get('type')) ? q.get('type') : 'application/octet-stream';
+    files.set(id, { data: Buffer.concat(chunks), name, type, room, messageId });
+    fileBytes += size;
+    post(room, { id: messageId, from: member.id, name: member.name, text: '', at: Date.now(), file: { id, name, type, size } });
+    reply(200);
+  });
+}
+
+function download(req, res, id) {
+  const f = files.get(id);
+  if (!f) { res.writeHead(404); return res.end('This file is no longer available.'); }
+  const headers = {
+    'Content-Type': f.type,
+    'Content-Disposition': `${INLINE_TYPES.has(f.type) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name.toWellFormed?.() ?? f.name).replace(/'/g, '%27')}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, no-store',
+  };
+  const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+  let start = 0, end = f.data.length - 1, code = 200;
+  if (range && (range[1] || range[2])) {   // video and audio seeking
+    if (range[1]) { start = +range[1]; if (range[2]) end = Math.min(+range[2], end); }
+    else start = Math.max(0, f.data.length - +range[2]);
+    if (start > end) { res.writeHead(416, { 'Content-Range': `bytes */${f.data.length}` }); return res.end(); }
+    code = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${f.data.length}`;
+  }
+  headers['Content-Length'] = end - start + 1;
+  res.writeHead(code, headers);
+  res.end(f.data.subarray(start, end + 1));
+}
+
 function expireIfEmpty(room) {
   if (room.open || room.members.size) return;
   clearTimeout(room.timer);
-  room.timer = setTimeout(() => { rooms.delete(room.id); sendLobby(); }, EMPTY_ROOM_MS);
+  room.timer = setTimeout(() => {
+    room.history.forEach(e => e.file && dropFile(e.file.id));
+    rooms.delete(room.id);
+    sendLobby();
+  }, EMPTY_ROOM_MS);
 }
 
 // ---------- Website files (built into the server) ----------
@@ -46,6 +151,7 @@ const PAGES = {
       <h1>Pull up a chair.</h1>
       <p>Chat by text, jump on mic, or start a room of your own.</p>
       <button id="openRoomBtn" class="primary big">Join the Open Room</button>
+      <button id="newCallBtn" class="big">📞 Private call</button>
     </section>
     <form id="createForm" class="card">
       <h2>Start a room</h2>
@@ -90,6 +196,8 @@ const PAGES = {
         <h3>Chat</h3>
         <div id="messages" aria-live="polite"></div>
         <form id="chatForm">
+          <button type="button" id="attachBtn" title="Upload a file (5 MB max)" aria-label="Upload a file">📎</button>
+          <input type="file" id="fileInput" hidden>
           <input id="chatInput" maxlength="500" placeholder="Say something…" autocomplete="off">
           <button class="primary">Send</button>
         </form>
@@ -102,6 +210,13 @@ const PAGES = {
       <h2>What should people call you?</h2>
       <input id="nameInput" maxlength="24" placeholder="Your name" required>
       <button class="primary">Continue</button>
+    </form>
+  </dialog>
+  <dialog id="callDialog">
+    <form method="dialog">
+      <h2 id="callFrom"></h2>
+      <button value="accept" class="primary">Accept</button>
+      <button value="decline" class="danger">Decline</button>
     </form>
   </dialog>
   <div id="toast" role="status" hidden></div>
@@ -153,7 +268,11 @@ ul { list-style:none; margin:0; padding:0; }
 #people button { padding:2px 8px; font-size:12px; }
 #messages { height:280px; overflow:auto; background:var(--bg); border-radius:10px; padding:10px; margin-bottom:8px; overflow-wrap:anywhere; }
 #messages p { margin:0 0 6px; } #messages b { color:var(--accent); margin-right:6px; }
-#chatForm { display:flex; gap:8px; }
+#chatForm { display:flex; gap:8px; } #chatForm input { min-width:0; }
+#messages img, #messages video { display:block; max-width:100%; max-height:220px; border-radius:8px; margin-top:4px; }
+#messages audio { display:block; max-width:100%; margin-top:4px; }
+#messages a { color:var(--text); }
+#messages button { padding:2px 8px; font-size:12px; margin-left:6px; }
 dialog { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:16px; width:min(360px,92vw); }
 dialog::backdrop { background:#000a; }
 dialog form { display:grid; gap:12px; }
@@ -170,7 +289,7 @@ const clientId = store.get('clientId') || rid();
 store.set('clientId', clientId);
 let myName = store.get('name') || '';
 
-let ws, you = null, room = null, members = [];
+let ws, you = null, room = null, members = [], token = null, returnPath = '/';
 let localStream = null, pendingStream = null;
 const out = new Map();   // connections where I send my media
 const inc = new Map();   // connections where I receive media
@@ -216,7 +335,8 @@ function showLobby() { $('lobby').hidden = false; $('room').hidden = true; }
 function resetRoom() {
   stopMedia();
   [...inc.keys()].forEach(id => closeConn(inc, id));
-  you = room = null;
+  you = room = token = null;
+  if ($('callDialog').open) $('callDialog').close('');
   members = [];
   $('messages').textContent = '';
   $('stage').textContent = '';
@@ -234,7 +354,9 @@ const on = {
   lobby(m) { if (!roomIdFromUrl()) renderRooms(m.rooms); },
   created(m) { store.set('owner:' + m.id, m.ownerKey); go('/r/' + m.id); },
   joined(m) {
-    you = m.you; room = m.room;
+    you = m.you; room = m.room; token = m.token;
+    $('attachBtn').hidden = !room.uploads;
+    $('shareBtn').hidden = room.direct;
     $('lobby').hidden = true; $('room').hidden = false;
     $('title').textContent = room.name;
     $('messages').textContent = '';
@@ -242,6 +364,20 @@ const on = {
   },
   roster(m) { if (!you) return; members = m.members; render(); syncConnections(); },
   chat: addMessage,
+  deleted(m) { document.querySelector(\`#messages p[data-id="\${CSS.escape(m.id)}"]\`)?.remove(); },
+  callStarted(m) { if (!room?.call) returnPath = location.pathname; go('/r/' + m.id); },
+  callInvite(m) {
+    const d = $('callDialog');
+    if (d.open) return send({ type: 'decline', id: m.id });
+    $('callFrom').textContent = \`📞 \${m.from} wants a private call\`;
+    d.returnValue = '';
+    d.onclose = () => {
+      if (d.returnValue === 'accept') { returnPath = location.pathname; go('/r/' + m.id); }
+      else if (d.returnValue === 'decline') send({ type: 'decline', id: m.id });
+    };
+    d.showModal();
+  },
+  declined() { toast('They declined the call.'); },
   error(m) { toast(m.text); if (pendingStream) { stopTracks(pendingStream); pendingStream = null; } },
   gone(m) { toast(m.text); history.pushState(null, '', '/'); resetRoom(); showLobby(); send({ type: 'lobby' }); },
   invited() { toast('The owner invited you to the mic. Press a "Join" button to accept.'); },
@@ -364,16 +500,56 @@ function addMessage(m) {
   const box = $('messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   const p = el('p');
+  p.dataset.id = m.id;
   p.append(el('b', m.name), el('span', m.text));
+  const mine = m.from === you;
+  if (mine || members.find(x => x.id === you)?.owner) p.append(button('Delete', () => send({ type: 'deleteMessage', id: m.id })));
+  if (m.file) p.append(fileView(m.file, mine, box));
   box.append(p);
   while (box.children.length > 200) box.firstChild.remove();
-  if (nearBottom || m.from === you) box.scrollTop = box.scrollHeight;
+  if (nearBottom || mine) box.scrollTop = box.scrollHeight;
+}
+
+function fileView(file, mine, box) {
+  const url = '/f/' + file.id;
+  const kind = file.type.split('/')[0];
+  const link = el('a', \`📄 \${file.name} (\${Math.ceil(file.size / 1024)} KB)\`);
+  link.href = url;
+  link.download = file.name;
+  if (!['image', 'video', 'audio'].includes(kind)) { const d = el('div'); d.append(link); return d; }
+  const media = () => {
+    const node = el(kind === 'image' ? 'img' : kind);
+    if (kind === 'image') { node.alt = file.name; node.onload = () => (box.scrollTop = box.scrollHeight); }
+    else { node.controls = true; node.playsInline = true; }
+    node.src = url;
+    return node;
+  };
+  const wrap = el('div');
+  if (mine || kind === 'audio') wrap.append(media());
+  // pictures and video from other people stay hidden until you choose to see them
+  else wrap.append(button(\`Show \${kind}: \${file.name}\`, () => wrap.replaceChildren(media())));
+  return wrap;
+}
+
+async function uploadFile(file) {
+  if (!file || !token) return;
+  if (file.size > 5 * 1024 * 1024) return toast('Files must be 5 MB or smaller.');
+  if (!file.size) return toast('That file is empty.');
+  $('attachBtn').disabled = true;
+  toast('Uploading…');
+  try {
+    const q = new URLSearchParams({ name: file.name, type: file.type });
+    const res = await fetch('/upload?' + q, { method: 'POST', headers: { 'X-Token': token }, body: file });
+    const body = await res.json();
+    toast(res.ok ? 'Sent.' : body.error);
+  } catch { toast('Upload failed. Try again.'); }
+  $('attachBtn').disabled = false;
 }
 
 function render() {
   const me = members.find(m => m.id === you);
   if (!me) return;
-  $('subtitle').textContent = room.open ? 'Open to everyone — anyone can take the mic'
+  $('subtitle').textContent = room.call ? (members.length < 2 ? 'Waiting for the other person…' : 'Only the two of you are in this call') : room.open ? 'Open to everyone — anyone can take the mic'
     : \`\${room.isPublic ? 'Public' : 'Link-only'} room · \${me.owner ? 'you are the owner' : 'the owner chooses who speaks'}\`;
   $('count').textContent = \`(\${members.length})\`;
 
@@ -381,6 +557,7 @@ function render() {
     const li = el('li');
     const tags = (m.owner ? ' 👑' : '') + (m.onStage ? ' 🎙️' : '') + (m.hand ? ' ✋' : '') + (m.id === you ? ' (you)' : '');
     li.append(el('span', m.name + tags));
+    if (!room.call && m.id !== you) li.append(button('📞 Call', () => send({ type: 'call', to: m.id })));
     if (me.owner && m.id !== you) {
       if (m.onStage) li.append(button('Remove mic', () => send({ type: 'unmic', id: m.id })));
       else if (m.invited) li.append(button('Cancel invite', () => send({ type: 'unmic', id: m.id })));
@@ -416,7 +593,7 @@ function render() {
   $('emptyStage').hidden = speakers.length > 0;
 
   const live = me.onStage && !!localStream;
-  const allowed = room.open || me.owner || me.invited;
+  const allowed = room.open || room.call || me.owner || me.invited;
   $('micAudio').hidden = $('micVideo').hidden = live || !allowed;
   $('handBtn').hidden = live || allowed;
   $('handBtn').textContent = me.hand ? 'Lower hand' : '✋ Raise hand';
@@ -438,7 +615,14 @@ $('camBtn').onclick = () => toggle(localStream.getVideoTracks());
 $('stepDown').onclick = () => { stopMedia(); send({ type: 'leaveMic' }); };
 $('hearBtn').onclick = () => { document.querySelectorAll('video').forEach(v => v.play().catch(() => {})); $('hearBtn').hidden = true; };
 $('hearBtn').hidden = true;
-$('leaveBtn').onclick = () => go('/');
+$('leaveBtn').onclick = () => { const to = room?.call ? returnPath : '/'; returnPath = '/'; go(to); };
+$('newCallBtn').onclick = async () => {
+  await askName();
+  returnPath = '/';
+  send({ type: 'newCall' });
+};
+$('attachBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = () => { uploadFile($('fileInput').files[0]); $('fileInput').value = ''; };
 $('home').onclick = e => { e.preventDefault(); go('/'); };
 $('openRoomBtn').onclick = () => go('/r/open');
 $('nameBtn').onclick = async () => { await askName(true); if (you) route(); };
@@ -471,9 +655,12 @@ fetch('/ice').then(r => r.json()).then(c => (iceConfig = c)).catch(() => {}).fin
 };
 
 // ---------- HTTP ----------
-const files = { '/app.js': 'text/javascript', '/style.css': 'text/css' };
+const assets = { '/app.js': 'text/javascript', '/style.css': 'text/css' };
 const server = http.createServer((req, res) => {
   const url = req.url.split('?')[0];
+  if (url === '/upload' && req.method === 'POST') return upload(req, res);
+  const fileId = url.match(/^\/f\/([\w-]+)$/)?.[1];
+  if (fileId) return download(req, res, fileId);
   if (url === '/ice') {
     const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
     if (process.env.TURN_URL) {
@@ -483,7 +670,7 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ iceServers }));
   }
   let file, type;
-  if (files[url]) { file = url.slice(1); type = files[url]; }
+  if (assets[url]) { file = url.slice(1); type = assets[url]; }
   else if (url === '/' || /^\/r\/[\w-]+$/.test(url)) { file = 'index.html'; type = 'text/html'; }
   else { res.writeHead(404); return res.end('Not found'); }
   res.writeHead(200, { 'Content-Type': type + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
@@ -542,14 +729,16 @@ const handlers = {
     const clientId = clean(msg.clientId, 40);
     if (!room) return send(ws, { type: 'gone', text: 'That room has closed or the link is wrong.' });
     if (room.banned.has(clientId)) return send(ws, { type: 'gone', text: 'The owner removed you from this room.' });
-    if (room.members.size >= MAX_MEMBERS) return send(ws, { type: 'gone', text: 'That room is full.' });
+    if (room.allowed && !room.allowed.has(clientId)) return send(ws, { type: 'gone', text: 'That call is private.' });
+    if (room.members.size >= (room.call ? 2 : MAX_MEMBERS)) return send(ws, { type: 'gone', text: room.call ? 'That call already has two people.' : 'That room is full.' });
     clearTimeout(room.timer);
-    const member = { id: newId(), ws, clientId, name: clean(msg.name, 24) || 'Guest',
+    const member = { id: newId(), token: newId(18), ws, clientId, name: clean(msg.name, 24) || 'Guest',
       owner: !!room.ownerKey && msg.ownerKey === room.ownerKey, onStage: false, hand: false, invited: false };
     room.members.set(member.id, member);
     ws.room = room;
     ws.member = member;
-    send(ws, { type: 'joined', you: member.id, room: { id: room.id, name: room.name, open: room.open, isPublic: room.isPublic }, history: room.history });
+    send(ws, { type: 'joined', you: member.id, token: member.token, history: room.history,
+      room: { id: room.id, name: room.name, open: room.open, isPublic: room.isPublic, call: !!room.call, direct: !!room.allowed, uploads: uploadsAllowed(room) } });
     sendRoster(room);
   },
 
@@ -561,17 +750,40 @@ const handlers = {
     ws.times = (ws.times || []).filter(t => now - t < 5000);
     if (ws.times.length >= 8) return send(ws, { type: 'error', text: 'Slow down a little.' });
     ws.times.push(now);
-    const entry = { from: member.id, name: member.name, text, at: now };
-    room.history.push(entry);
-    if (room.history.length > 50) room.history.shift();
-    broadcast(room, { type: 'chat', ...entry });
+    post(room, { id: newId(), from: member.id, name: member.name, text, at: now });
+  },
+
+  deleteMessage(ws, msg) {
+    const { room, member } = ws;
+    const entry = room?.history.find(e => e.id === msg.id);
+    if (entry && (member.owner || entry.from === member.id)) removeMessage(room, entry.id);
+  },
+
+  // Private two-person calls
+  newCall(ws) {
+    const room = startCall(ws);
+    if (room) send(ws, { type: 'callStarted', id: room.id });
+  },
+  call(ws, msg) {
+    const { room, member } = ws;
+    const target = room?.members.get(msg.to);
+    if (!target || target === member || room.call) return;
+    const call = startCall(ws);
+    if (!call) return;
+    call.allowed = new Set([member.clientId, target.clientId]);
+    send(target.ws, { type: 'callInvite', id: call.id, from: member.name });
+    send(ws, { type: 'callStarted', id: call.id });
+  },
+  decline(ws, msg) {
+    const call = rooms.get(String(msg.id));
+    if (call?.allowed?.has(ws.member?.clientId)) broadcast(call, { type: 'declined' });
   },
 
   // Ask to speak (or step on stage if allowed)
   takeMic(ws) {
     const { room, member } = ws;
     if (!room || member.onStage) return;
-    if (!(room.open || member.owner || member.invited)) return;
+    if (!(room.open || room.call || member.owner || member.invited)) return;
     if (speakerCount(room) >= MAX_SPEAKERS) return send(ws, { type: 'error', text: 'All mic spots are taken.' });
     member.onStage = true;
     member.hand = member.invited = false;
@@ -620,6 +832,16 @@ const handlers = {
     send(target.ws, { type: 'signal', from: member.id, dir, cid: msg.cid, data: msg.data });
   },
 };
+
+function startCall(ws) {
+  if (rooms.size >= MAX_ROOMS) return void send(ws, { type: 'error', text: 'Too many rooms right now. Try again later.' });
+  if (Date.now() - (ws.lastCreate || 0) < 5000) return void send(ws, { type: 'error', text: 'Wait a few seconds before starting another call.' });
+  ws.lastCreate = Date.now();
+  const room = makeRoom(newId(12), 'Private call', false, null);
+  room.call = true;
+  expireIfEmpty(room);
+  return room;
+}
 
 function ownerAction(fn) {
   return (ws, msg) => {
